@@ -113,30 +113,43 @@ bool ReplayEngine::Start(const Settings& settings, std::wstring& error)
         Emit({ EngineEventType::Error, L"Audio capture unavailable - recording video only. " + audioError, L"", false });
     }
 
-    // 6) Capture: WGC first, Desktop Duplication as fallback
+    // 6) Capture. Windows Graphics Capture (WGC) draws a yellow border that desktop apps usually cannot hide,
+    //    whereas Desktop Duplication never draws one. Border off -> Desktop Duplication first, WGC as fallback;
+    //    border on -> WGC first, Desktop Duplication as fallback.
     FrameCallback cb = [this](const CapturedFrame& f) { OnFrame(f); };
-    std::wstring wgcError;
-    if (WgcCapture::IsSupported()) {
+    std::wstring wgcError, dupError;
+    auto tryWgc = [&]() {
+        if (!WgcCapture::IsSupported()) {
+            wgcError = L"Windows Graphics Capture requires Windows 10 version 1903 or newer";
+            LOG_WARN(L"%s", wgcError.c_str());
+            return;
+        }
         auto wgc = std::make_unique<WgcCapture>();
         if (wgc->Start(*device_, mon.handle, settings.captureCursor, settings.showCaptureBorder, cb, wgcError)) {
             capture_ = std::move(wgc);
         } else {
-            LOG_WARN(L"WGC unavailable (%s) - trying Desktop Duplication", wgcError.c_str());
+            LOG_WARN(L"WGC unavailable (%s)", wgcError.c_str());
         }
-    } else {
-        wgcError = L"Windows Graphics Capture requires Windows 10 version 1903 or newer";
-        LOG_WARN(L"%s", wgcError.c_str());
-    }
-    if (!capture_) {
+    };
+    auto tryDup = [&]() {
         auto dup = std::make_unique<DuplicationCapture>();
-        std::wstring dupError;
         if (dup->Start(*device_, mon.handle, settings.captureCursor, settings.showCaptureBorder, cb, dupError)) {
             capture_ = std::move(dup);
         } else {
-            error = L"Screen capture failed. " + wgcError + L" / " + dupError;
-            TeardownLocked();
-            return false;
+            LOG_WARN(L"Desktop Duplication unavailable (%s)", dupError.c_str());
         }
+    };
+    if (settings.showCaptureBorder) {
+        tryWgc();
+        if (!capture_) tryDup();
+    } else {
+        tryDup();
+        if (!capture_) tryWgc();
+    }
+    if (!capture_) {
+        error = L"Screen capture failed. " + wgcError + L" / " + dupError;
+        TeardownLocked();
+        return false;
     }
 
     // 7) Watchdog
